@@ -156,7 +156,7 @@ async function transferSession(source, destination, session, options) {
   const pool = await storage.isPoolMember(destination, switcherRoot);
   const touchesPool = pool || await storage.isPoolMember(source, switcherRoot);
   if (touchesPool) await storage.assertNoRecovery(switcherRoot);
-  let lock = null, releaseStore = null;
+  let switchLock = null, releaseStore = null;
   if (pool) {
     releaseStore = await storage.acquireStoreLock(switcherRoot, `transfer ${session.id}`);
     try {
@@ -166,9 +166,11 @@ async function transferSession(source, destination, session, options) {
       if (!(await storage.isPoolMember(destination, switcherRoot))) throw new Error('Shared storage changed while waiting. Switch again.');
     } catch (e) { await releaseStore(); throw e; }
   } else {
-    lock = await safe(destination, '.profile-switch-lock', ctx);
+    await safe(destination, storage.SWITCH_LOCK, ctx);
     await fs.mkdir(destination, { recursive: true });
-    try { await fs.mkdir(lock); } catch (e) { if (e.code === 'EEXIST') throw new Error('Another transfer is active, or an interrupted transfer needs recovery. Inspect .profile-switch-lock before retrying.'); throw e; }
+    // Records its owner (PID, token, session), so a lock left by a stopped
+    // window can be told apart and cleared in Manage Storage.
+    switchLock = await storage.acquireSwitchLock(destination, { sessionId: session.id, source, switcherRoot });
   }
   let checked = false;
   const underStore = run => pool ? run() : storage.withStoreLock(switcherRoot, `backup ${session.id}`, async () => {
@@ -329,11 +331,13 @@ async function transferSession(source, destination, session, options) {
           retainLock = false;
         } catch { /* Keep the store lock instead: it blocks every shared-storage write. */ }
       }
+      // The kept switch lock says so, with where the backups are, so it is never taken for a stale one.
+      if (switchLock) await switchLock.markRecovery({ sessionId: session.id, project: session.project, asides: swaps.filter(s => s.aside).map(s => s.aside), manifest: manifest ? storage.manifestPath(switcherRoot, manifest.id) : null, error: e.message, recoveryError: recoveryError.message }).catch(() => { /* Unmarked, the lock stays live while this window runs; afterwards the kept .old- aside without an identical target still makes it a recovery lock. */ });
       throw new Error(message);
     }
     throw e;
   } finally {
-    if (!retainLock) { if (lock) await fs.rmdir(lock); if (releaseStore) await releaseStore(); }
+    if (!retainLock) { if (switchLock) await switchLock.release(); if (releaseStore) await releaseStore(); }
   }
 }
 async function transferWorkspace(source, destination, sessions, options) {
@@ -351,7 +355,8 @@ async function transferWorkspace(source, destination, sessions, options) {
     for (const session of sessions) copied.push(await transferSession(source, destination, session, { ...options, ...ctx }));
   } catch (error) {
     // Earlier transfers remain recoverable; the caller must not change the panel profile.
-    throw new Error(`Workspace history copy stopped: ${error.message}. The panel profile was not changed. ${copied.length} conversations were copied with backups; retry after resolving the error.`);
+    // A switch-lock refusal keeps its code and state, so the caller can name the profile.
+    throw Object.assign(new Error(`Workspace history copy stopped: ${error.message}. The panel profile was not changed. ${copied.length} conversations were copied with backups; retry after resolving the error.`), error.code === 'ESWITCHLOCKED' ? { code: error.code, switchLock: error.switchLock } : {});
   }
   return copied;
 }
@@ -387,7 +392,9 @@ async function transferEach(source, destination, sessions, options) {
     try { copied.push(await transferSession(source, destination, session, { ...options, ...ctx })); }
     catch (error) {
       if (/recovery required/i.test(error.message)) throw error;
-      skipped.push({ session, reason: error.message });
+      // A switch-lock refusal is worded for the destination profile by name.
+      const reason = error.code === 'ESWITCHLOCKED' && error.switchLock ? storage.switchLockMessage(error.switchLock, options?.destinationName || 'this profile') : error.message;
+      skipped.push({ session, reason });
     }
   }
   return { copied, skipped };

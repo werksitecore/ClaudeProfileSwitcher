@@ -191,8 +191,9 @@ async function activate(context) {
   // when open in the destination or another profile that shares the file.
   async function carryAlong(source, destination, sessions, ignorePids = []) {
     const { ready, copy, busy } = await notOpenElsewhere(destination, source, sessions, ignorePids);
-    const linked = await transferEach(source, destination, ready, transferOptions());
-    const copiedResult = copy.length ? await transferEach(source, destination, copy, { ...transferOptions(), link: false }) : { copied: [], skipped: [] };
+    const destinationName = nameOf(destination);
+    const linked = await transferEach(source, destination, ready, { ...transferOptions(), destinationName });
+    const copiedResult = copy.length ? await transferEach(source, destination, copy, { ...transferOptions(), link: false, destinationName }) : { copied: [], skipped: [] };
     const copied = [...linked.copied, ...copiedResult.copied.map(r => ({ ...r, copiedInstead: [...(r.copiedInstead || []), { name: path.join('projects', String(r.project || ''), `${r.id}.jsonl`), reason: 'open in the source profile' }] }))];
     return { copied, skipped: [...busy, ...linked.skipped, ...copiedResult.skipped] };
   }
@@ -393,7 +394,15 @@ async function activate(context) {
     if (busy) return vscode.window.showInformationMessage(busyMessage());
     busy = true;
     busyLabel = label;
-    try { await run(); } catch (error) { await vscode.window.showErrorMessage(`Claude Profiles: ${error.message}`); } finally { busy = false; busyLabel = ''; knownDirectory = currentDirectory(); }
+    try { await run(); } catch (error) { await vscode.window.showErrorMessage(`Claude Profiles: ${errorText(error)}`); } finally { busy = false; busyLabel = ''; knownDirectory = currentDirectory(); }
+  }
+  // A switch refused by a profile's switch lock is explained by the lock's
+  // state, naming the profile from the profile list.
+  const nameOf = directory => profiles().find(p => path.resolve(p.directory).toLowerCase() === path.resolve(String(directory || '')).toLowerCase())?.name || 'this profile';
+  function errorText(error) {
+    const s = storageApi();
+    if (error?.code !== 'ESWITCHLOCKED' || !error.switchLock || typeof s.switchLockMessage !== 'function') return error?.message;
+    return s.switchLockMessage(error.switchLock, nameOf(error.switchLock.directory));
   }
   // What holds the extension (an action and, in Optimize Storage, its step).
   let busyLabel = '';
@@ -769,6 +778,23 @@ async function activate(context) {
     await s.releaseStaleLock(SWITCHER_ROOT, { confirm: true });
     await vscode.window.showInformationMessage('The storage lock was released.');
   }
+  // A profile's switch lock left by a switch that stopped (window closed or reloaded mid-switch).
+  async function clearSwitchLock(lock) {
+    const s = storageApi(), name = lock.profile.name;
+    const when = s.localTime ? s.localTime(lock.since) : new Date(lock.since).toLocaleString();
+    const owner = lock.owner && !lock.owner.unreadable && Number.isSafeInteger(lock.owner.pid) ? ` (PID ${lock.owner.pid})` : '';
+    const accept = await vscode.window.showWarningMessage(`Clear the switch lock in ${name}, left by a switch that was interrupted on ${when}${owner}? First reload or close every other VS Code window, so none can still be switching into ${name}. It is cleared only if that switch is confirmed to have stopped and left no transfer files behind.`, { modal: true }, 'Clear Lock');
+    if (!accept) return;
+    const cleared = await s.releaseStaleSwitchLock(lock.profile.directory, { confirm: true, switcherRoot: SWITCHER_ROOT });
+    await vscode.window.showInformationMessage(cleared ? `The switch lock in ${name} was cleared. Switch again.` : `${name} has no switch lock any more.`);
+  }
+  // Profiles (Default included) whose switch lock was left by a switch that stopped.
+  async function staleSwitchLocks() {
+    const s = storageApi();
+    if (typeof s.switchLockStatus !== 'function') return [];
+    const states = await Promise.all(storageProfiles().map(p => s.switchLockStatus(p.directory, { switcherRoot: SWITCHER_ROOT }).then(state => ({ ...state, profile: p }), () => null)));
+    return states.filter(x => x && ['stale', 'legacy-stale'].includes(x.status));
+  }
   async function clearMarker(marker) {
     const s = storageApi();
     const accept = await vscode.window.showWarningMessage(`Clear the leftover migration marker from PID ${marker.pid} (started ${s.localTime(marker.started)})? No migration is running, and the marker blocks switching. It is cleared only if it is confirmed to be left over.`, { modal: true }, 'Clear Marker');
@@ -778,7 +804,7 @@ async function activate(context) {
   }
   async function manageStorage() {
     const s = storageApi();
-    const [metrics, owner, journal, recovery, marker, legacy, links] = await progress('Measuring Claude storage', () => Promise.all([s.measure({ switcherRoot: SWITCHER_ROOT, profiles: storageProfiles() }), s.readStoreLock(SWITCHER_ROOT), s.readJournal(SWITCHER_ROOT).catch(() => null), s.readRecovery(SWITCHER_ROOT), s.migrationMarker(SWITCHER_ROOT).catch(() => null), (s.legacyObjects ? s.legacyObjects(SWITCHER_ROOT) : Promise.resolve([])).catch(() => []), linkingApi().readLinkJournal(SWITCHER_ROOT).catch(() => null)]));
+    const [metrics, owner, journal, recovery, marker, legacy, links, switchLocks] = await progress('Measuring Claude storage', () => Promise.all([s.measure({ switcherRoot: SWITCHER_ROOT, profiles: storageProfiles() }), s.readStoreLock(SWITCHER_ROOT), s.readJournal(SWITCHER_ROOT).catch(() => null), s.readRecovery(SWITCHER_ROOT), s.migrationMarker(SWITCHER_ROOT).catch(() => null), (s.legacyObjects ? s.legacyObjects(SWITCHER_ROOT) : Promise.resolve([])).catch(() => []), linkingApi().readLinkJournal(SWITCHER_ROOT).catch(() => null), staleSwitchLocks().catch(() => [])]));
     const separator = label => ({ label, kind: vscode.QuickPickItemKind?.Separator });
     // Choosing a metric opens the full analysis with exact numbers.
     const blocked = metric => metric.key === 'reclaimable' && metrics.reclaimableBlocked?.length;
@@ -802,7 +828,8 @@ async function activate(context) {
       { label: '$(pass) Verify Storage Integrity', run: verifyStorage },
       ...(sharedInUse ? [{ label: '$(discard) Roll Back Shared Storage', description: 'Gives profiles that use shared storage their own folders again', run: rollbackStorage }] : []),
       { label: '$(pinned) Discard Pinned Backups', description: 'Lists what each backup holds', run: discardPinned },
-      ...(owner ? [{ label: '$(unlock) Release Stale Storage Lock', description: owner.unreadable ? 'unknown owner' : `PID ${owner.pid}: ${owner.purpose}`, run: () => releaseLock(owner) }] : [])
+      ...(owner ? [{ label: '$(unlock) Release Stale Storage Lock', description: owner.unreadable ? 'unknown owner' : `PID ${owner.pid}: ${owner.purpose}`, run: () => releaseLock(owner) }] : []),
+      ...switchLocks.map(lock => ({ label: '$(unlock) Clear Stale Switch Lock', description: `${lock.profile.name}: switch interrupted on ${s.localTime ? s.localTime(lock.since) : new Date(lock.since).toLocaleString()}`, run: () => clearSwitchLock(lock) }))
     ];
     const pick = await vscode.window.showQuickPick([separator('Storage'), ...rows, separator('Actions'), ...actions], { title: 'Claude Profiles: Manage Storage', placeHolder: 'Choose a storage action' });
     if (pick?.run) await pick.run();
@@ -817,7 +844,7 @@ async function activate(context) {
       if (busy) return void vscode.window.showInformationMessage(busyMessage());
       busy = true;
       busyLabel = COMMAND_NAMES[command] || command;
-      try { await run(); } catch (error) { await vscode.window.showErrorMessage(`Claude Profiles: ${error.message}`); } finally { busy = false; busyLabel = ''; knownDirectory = currentDirectory(); }
+      try { await run(); } catch (error) { await vscode.window.showErrorMessage(`Claude Profiles: ${errorText(error)}`); } finally { busy = false; busyLabel = ''; knownDirectory = currentDirectory(); }
     }));
   }
   context.subscriptions.push(bar, vscode.workspace.onDidChangeConfiguration(event => {

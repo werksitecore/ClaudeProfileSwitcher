@@ -267,6 +267,212 @@ async function releaseStaleLock(switcherRoot, { confirm, alive = processAlive, n
   return true;
 }
 
+// ---- Per-profile switch lock -------------------------------------------------
+
+// A transfer into a profile holds <profile>/.profile-switch-lock (mkdir is
+// atomic across processes) with owner.json inside, like the store lock. The
+// lock is kept on purpose when a transfer cannot undo itself: a durable
+// `recovery` file is created in it first, and any entry besides owner.json
+// means recovery. A lock whose owner has stopped is cleared only by the user,
+// in Manage Storage.
+const SWITCH_LOCK = '.profile-switch-lock';
+const SWITCH_RECOVERY = 'recovery';
+// A lock with no readable owner (an older version's, or one cut off while
+// being created) is judged by age alone, so the wait is long.
+const SWITCH_LOCK_LEGACY_MS = 30 * 60 * 1000;
+// How far a live PID's real start time may differ from the recorded one
+// before the PID is taken to belong to another process.
+const START_TOLERANCE_MS = 5000;
+const RELEASABLE = ['stale', 'legacy-stale'];
+// Tokens of the locks this process holds now: a lock with this process's PID
+// and another token was left by an earlier run that reused the PID.
+const heldSwitchTokens = new Set();
+const switchLockDir = profileDir => path.join(path.resolve(profileDir), SWITCH_LOCK);
+const processStartedMs = () => Date.now() - process.uptime() * 1000;
+// The start time (ms since the epoch) of a running process, from the Windows
+// process list; null when it cannot be read (then the lock counts as live).
+function processStartTime(pid) {
+  if (process.platform !== 'win32' || !Number.isSafeInteger(pid) || pid <= 0) return Promise.resolve(null);
+  const script = `$p = Get-CimInstance Win32_Process -Filter 'ProcessId = ${pid}' -ErrorAction SilentlyContinue; if ($p) { $p.CreationDate.ToUniversalTime().ToString('o') } else { (Get-Process -Id ${pid} -ErrorAction Stop).StartTime.ToUniversalTime().ToString('o') }`;
+  return new Promise(resolve => {
+    execFile('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script], { timeout: 15000, windowsHide: true }, (error, stdout) => {
+      const when = error ? NaN : Date.parse(String(stdout).trim());
+      resolve(Number.isFinite(when) ? when : null);
+    });
+  });
+}
+async function readSwitchLock(profileDir) {
+  const lock = switchLockDir(profileDir), stat = await lstatOrNull(lock);
+  if (!stat) return null;
+  const id = { mtime: stat.mtimeMs, ino: stat.ino, birth: stat.birthtimeMs };
+  if (stat.isSymbolicLink() || !stat.isDirectory()) return { invalid: true, ...id };
+  let names = [];
+  try { names = await fs.readdir(lock); } catch (e) { if (e.code !== 'ENOENT') throw e; }
+  const extras = names.filter(n => n !== 'owner.json').sort();
+  let owner = null, marker = null;
+  try { owner = JSON.parse(await fs.readFile(path.join(lock, 'owner.json'), 'utf8')); } catch { /* Missing or partly written: judged by age. */ }
+  if (extras.includes(SWITCH_RECOVERY)) {
+    try { marker = JSON.parse(await fs.readFile(path.join(lock, SWITCH_RECOVERY), 'utf8')); } catch { /* Empty or partly written: still a recovery lock. */ }
+    if (!marker || typeof marker !== 'object' || Array.isArray(marker)) marker = null;
+  }
+  const base = owner && typeof owner === 'object' && !Array.isArray(owner) ? owner : { unreadable: true };
+  return { ...(marker || {}), ...base, ...(marker && !base.asides ? { asides: marker.asides, manifest: marker.manifest } : {}), extras, ...id };
+}
+// This extension's exact .tmp-<uuid> and .old-<uuid> names in a profile's own
+// history folders (shared folders belong to the store, not to this lock).
+async function profileLeftovers(profileDir, switcherRoot, { olderThan = 0, now = Date.now() } = {}) {
+  const roots = [];
+  for (const name of SHAREABLE) if ((await folderStatus(profileDir, name, switcherRoot)) === 'private') roots.push({ root: path.resolve(profileDir), dir: path.join(path.resolve(profileDir), name), rel: name });
+  return scanLeftoverRoots(roots, { olderThan, now });
+}
+// The lock's state from its owner alone: free, live, recovery, stale,
+// legacy-stale (no readable owner and older than 30 minutes) or invalid.
+// A live PID whose real start time differs from the recorded one was reused
+// by another process: stale. An unreadable start time keeps the lock live.
+async function switchLockState(profileDir, { alive = processAlive, now = Date.now(), self = process.pid, startTime = processStartTime } = {}) {
+  const directory = path.resolve(profileDir), lock = switchLockDir(directory);
+  const owner = await readSwitchLock(directory);
+  if (!owner) return { status: 'free', directory, lock };
+  const started = !owner.unreadable && !Number.isNaN(new Date(owner.started).getTime()) ? owner.started : new Date(owner.mtime).toISOString();
+  const base = { directory, lock, owner, since: started };
+  if (owner.invalid) return { ...base, status: 'invalid', reason: `${lock} is not a plain folder` };
+  // A recovery marker, or anything unknown, in the lock folder: never releasable.
+  if (owner.recovery === true || owner.extras.length) return { ...base, status: 'recovery' };
+  if (owner.unreadable || !Number.isSafeInteger(owner.pid) || owner.pid <= 0) return { ...base, status: now - owner.mtime < SWITCH_LOCK_LEGACY_MS ? 'live' : 'legacy-stale' };
+  if (owner.pid === self) return { ...base, status: heldSwitchTokens.has(owner.token) ? 'live' : 'stale' };
+  if (!alive(owner.pid)) return { ...base, status: 'stale' };
+  if (Number.isFinite(owner.processStarted)) {
+    const real = await Promise.resolve(startTime(owner.pid)).catch(() => null);
+    if (Number.isFinite(real) && Math.abs(real - owner.processStarted) > START_TOLERANCE_MS) return { ...base, status: 'stale', reused: true };
+  }
+  return { ...base, status: 'live' };
+}
+// The target an exact .old-<uuid> aside was moved away from.
+const asideTarget = abs => path.join(path.dirname(abs), path.basename(abs).match(LEFTOVER)[1]);
+// True when `a` and `b` are both plain files, or both plain folders without
+// links, with byte-identical content (same names, same SHA-256 per file).
+async function sameContent(a, b) {
+  const [sa, sb] = [await lstatOrNull(a), await lstatOrNull(b)];
+  if (!sa || !sb || sa.isSymbolicLink() || sb.isSymbolicLink()) return false;
+  if (sa.isFile() && sb.isFile()) return sa.size === sb.size && (await hashFile(a)).sha256 === (await hashFile(b)).sha256;
+  if (!sa.isDirectory() || !sb.isDirectory()) return false;
+  const [wa, wb] = [await walk(a), await walk(b)];
+  if (wa.links.length || wb.links.length || wa.files.length !== wb.files.length) return false;
+  const other = new Map(wb.files.map(f => [f.rel, f]));
+  for (const f of wa.files) {
+    const g = other.get(f.rel);
+    if (!g || g.size !== f.size || (await hashFile(f.abs)).sha256 !== (await hashFile(g.abs)).sha256) return false;
+  }
+  return true;
+}
+// A moved-aside (.old-) entry left by a stopped switch may be the only copy of
+// the destination's previous version: it is safe only when its target exists
+// with identical content. Everything else needs recovery by hand.
+async function unsafeAsides(leftovers) {
+  const out = [];
+  for (const x of leftovers) if (x.kind === 'old' && !(await sameContent(x.abs, asideTarget(x.abs)))) out.push(x.abs);
+  return out;
+}
+// As switchLockState, plus, for a stale lock: recovery when a moved-aside
+// version is not identical to its target, and blocked-by-leftovers while
+// other leftover transfer files remain.
+async function switchLockStatus(profileDir, { switcherRoot, alive, now, self, startTime } = {}) {
+  const state = await switchLockState(profileDir, { alive, now, self, startTime });
+  if (!RELEASABLE.includes(state.status)) return state;
+  const leftovers = await profileLeftovers(state.directory, switcherRoot);
+  const asides = await unsafeAsides(leftovers);
+  if (asides.length) return { ...state, status: 'recovery', stale: state.status, asides, leftovers: leftovers.map(x => x.abs) };
+  return leftovers.length ? { ...state, status: 'blocked-by-leftovers', stale: state.status, leftovers: leftovers.map(x => x.abs) } : state;
+}
+const switchLockTime = state => localTime(state.since);
+// The message for a switch refused by this lock, without profile names (the
+// extension names the profile from its own list).
+function switchLockMessage(state, name = 'this profile') {
+  const owner = state.owner || {};
+  const asides = state.asides || owner.asides || [];
+  const pid = !owner.unreadable && Number.isSafeInteger(owner.pid) ? ` (PID ${owner.pid})` : '';
+  switch (state.status) {
+    case 'live': return `Another window${pid} is switching into ${name} right now. Wait for it to finish, then switch again.`;
+    case 'stale': case 'legacy-stale': return `A switch into ${name} was interrupted on ${switchLockTime(state)}. Run Claude Profiles: Manage Storage → Clear Stale Switch Lock, then switch again.`;
+    case 'blocked-by-leftovers': return `A switch into ${name} was interrupted on ${switchLockTime(state)} and left transfer files behind. Run Claude Profiles: Manage Storage → Remove Leftover Transfer Files first, then Clear Stale Switch Lock, then switch again.`;
+    case 'recovery': return `Transfer recovery required in ${name}. The previous destination files are kept next to them (${asides.join(', ') || 'none moved'})${owner.manifest ? ` and listed in ${owner.manifest}` : ''}. Do not resume until restored. Then remove ${state.lock} by hand.`;
+    case 'invalid': return `${state.lock} is not a plain folder. Check it by hand before switching into ${name}.`;
+    default: return `The switch lock in ${name} blocks switching.`;
+  }
+}
+async function acquireSwitchLock(profileDir, { sessionId = null, source = null, switcherRoot } = {}) {
+  const directory = path.resolve(profileDir), lock = switchLockDir(directory), ownerFile = path.join(lock, 'owner.json');
+  await assertPlainPath(directory, lock, { allowMissing: true });
+  try { await fs.mkdir(lock); }
+  catch (e) {
+    if (e.code !== 'EEXIST') throw e;
+    const state = await switchLockStatus(directory, { switcherRoot }).catch(() => ({ status: 'live', directory, lock, owner: null }));
+    throw Object.assign(new Error(switchLockMessage(state)), { code: 'ESWITCHLOCKED', switchLock: state });
+  }
+  const token = crypto.randomUUID();
+  const owner = { pid: process.pid, processStarted: processStartedMs(), started: new Date().toISOString(), purpose: 'transfer', token, sessionId, destination: directory, source: source ? path.resolve(source) : null };
+  heldSwitchTokens.add(token);
+  try { await writeAtomic(ownerFile, JSON.stringify(owner, null, 2), directory); }
+  catch (e) { heldSwitchTokens.delete(token); await fs.unlink(ownerFile).catch(() => {}); await fs.rmdir(lock).catch(() => {}); throw e; }
+  let released = false;
+  return {
+    lock, token,
+    // Keeps the lock and marks it as a recovery lock, with where the backups
+    // are. The durable `recovery` file comes first: until it exists the token
+    // stays held (live while this process runs), and once it exists the lock
+    // is a recovery lock whatever happens to owner.json.
+    async markRecovery(details) {
+      released = true;
+      const current = await readSwitchLock(directory);
+      if (current?.token !== token) return;
+      const recorded = new Date().toISOString();
+      const marker = await fs.open(path.join(lock, SWITCH_RECOVERY), 'wx', 0o600);
+      try { await marker.writeFile(JSON.stringify({ ...details, recovery: true, recorded }, null, 2)); await marker.sync(); }
+      finally { await marker.close(); }
+      heldSwitchTokens.delete(token);
+      const { token: _held, ...kept } = owner;
+      await writeAtomic(ownerFile, JSON.stringify({ ...kept, ...details, recovery: true, recorded }, null, 2), directory);
+    },
+    // Removes only this transfer's own lock: owner.json, then the empty folder.
+    async release() {
+      if (released) return;
+      released = true;
+      heldSwitchTokens.delete(token);
+      const current = await readSwitchLock(directory);
+      if (current?.token !== token || current.extras.length) return;
+      await assertPlainPath(directory, ownerFile);
+      await fs.unlink(ownerFile);
+      await fs.rmdir(lock);
+    }
+  };
+}
+// Never automatic: only for a lock whose owner has stopped, with no leftover
+// transfer files, after the user confirmed. Removes owner.json and the empty
+// lock folder, nothing else.
+async function releaseStaleSwitchLock(profileDir, { confirm, switcherRoot, alive, now, self, startTime, lock: lockOptions } = {}) {
+  if (confirm !== true) throw new Error('Clearing a switch lock requires confirmation');
+  const directory = path.resolve(profileDir), lock = switchLockDir(directory), ownerFile = path.join(lock, 'owner.json');
+  return withStoreLock(switcherRoot, 'switch lock release', async () => {
+    const state = await switchLockStatus(directory, { switcherRoot, alive, now, self, startTime });
+    if (state.status === 'free') return false;
+    if (!RELEASABLE.includes(state.status)) {
+      const why = { live: 'the switch that set it may still be running', recovery: `a transfer could not undo itself and needs recovery first${state.asides?.length ? ` (moved-aside versions without an identical current file: ${state.asides.join(', ')})` : ''}`, 'blocked-by-leftovers': `leftover transfer files remain (${(state.leftovers || []).join(', ')}); run Remove Leftover Transfer Files first`, invalid: 'it is not a plain folder' }[state.status] || state.status;
+      throw Object.assign(new Error(`The switch lock in ${directory} was not cleared: ${why}.`), { code: 'ESWITCHLOCKED', switchLock: state });
+    }
+    await assertPlainPath(directory, lock);
+    const names = await fs.readdir(lock);
+    const extra = names.filter(n => n !== 'owner.json');
+    if (extra.length) throw new Error(`The switch lock in ${directory} holds other files (${extra.join(', ')}). It was not cleared; check them by hand.`);
+    // Refuse if the lock was replaced, or its owner changed, after it was checked.
+    const again = await readSwitchLock(directory);
+    const same = again && !again.invalid && again.ino === state.owner.ino && again.birth === state.owner.birth && again.token === state.owner.token && !!again.unreadable === !!state.owner.unreadable && again.recovery !== true && !again.extras.length;
+    if (!same) throw new Error(`The switch lock in ${directory} changed while it was being checked. It was not cleared; open Manage Storage again.`);
+    if (names.includes('owner.json')) { await assertPlainPath(directory, ownerFile); await fs.unlink(ownerFile); }
+    await fs.rmdir(lock);
+    return true;
+  }, lockOptions);
+}
+
 // ---- Migration journal -----------------------------------------------------
 
 async function readJournal(switcherRoot) {
@@ -2079,19 +2285,41 @@ async function removeManifestless(switcherRoot, entry, { lock, skipped, result, 
 
 // This extension's exact staged (.tmp-<uuid>) and moved-aside (.old-<uuid>)
 // names in profile history folders and shared/, older than `olderThan`.
-// Profiles with a .profile-switch-lock or a pending transfer recovery are skipped.
-async function findLeftovers(switcherRoot, profiles, { olderThan = DAY, now = Date.now() } = {}) {
-  const p = paths(switcherRoot), found = [], skipped = [];
+// Profiles with a pending transfer recovery, or a switch lock that is live or
+// kept for recovery, are skipped. A profile whose switch lock was left by a
+// stopped switch is scanned at any age (nothing can be writing there), but
+// only for staged .tmp- entries and .old- asides whose target exists with
+// identical content. Any other .old- aside there may be the only copy of the
+// destination's previous version: it is kept, and the lock needs recovery.
+async function findLeftovers(switcherRoot, profiles, { olderThan = DAY, now = Date.now(), alive, startTime } = {}) {
+  const p = paths(switcherRoot), skipped = [];
   const recovery = (await readRecovery(switcherRoot)) || [];
   const pending = new Set(recovery.map(e => e.destination && normalize(e.destination)).filter(Boolean));
-  const roots = [];
+  const roots = [], staleRoots = [];
   for (const profile of profiles) {
-    if (await lstatOrNull(path.join(profile.directory, '.profile-switch-lock'))) { skipped.push({ path: profile.directory, reason: cleanupSkipReason({ kind: 'backup' }, true) }); continue; }
+    let into = roots;
+    if (await lstatOrNull(path.join(profile.directory, SWITCH_LOCK))) {
+      if (!RELEASABLE.includes((await switchLockState(profile.directory, { alive, startTime })).status)) { skipped.push({ path: profile.directory, reason: cleanupSkipReason({ kind: 'backup' }, true) }); continue; }
+      into = staleRoots;
+    }
     if (pending.has(normalize(profile.directory))) { skipped.push({ path: profile.directory, reason: 'a transfer recovery is pending for this profile' }); continue; }
-    for (const name of SHAREABLE) if ((await folderStatus(profile.directory, name, switcherRoot)) === 'private') roots.push({ root: profile.directory, dir: path.join(profile.directory, name), rel: name });
+    for (const name of SHAREABLE) if ((await folderStatus(profile.directory, name, switcherRoot)) === 'private') into.push({ root: profile.directory, dir: path.join(profile.directory, name), rel: name });
   }
   if (recovery.length) skipped.push({ path: p.shared, reason: 'a transfer recovery is pending' });
   else for (const name of SHAREABLE) if ((await lstatOrNull(path.join(p.shared, name)))?.isDirectory()) roots.push({ root: p.root, dir: path.join(p.shared, name), rel: name });
+  const found = await scanLeftoverRoots(roots, { olderThan, now });
+  const underStale = await scanLeftoverRoots(staleRoots, { olderThan: 0, now });
+  const unsafe = new Set(await unsafeAsides(underStale));
+  for (const x of underStale) {
+    if (unsafe.has(x.abs)) skipped.push({ path: x.abs, reason: 'a moved-aside version left by an interrupted switch, without an identical current file; it may be the only copy, so the switch lock needs recovery by hand' });
+    else found.push({ ...x, staleLock: true });
+  }
+  return { found, skipped };
+}
+// Exact .tmp-<uuid> and .old-<uuid> names under each root; with olderThan > 0,
+// only entries whose newest file is older than that.
+async function scanLeftoverRoots(roots, { olderThan = DAY, now = Date.now() } = {}) {
+  const found = [];
   const newest = async (abs, stat) => {
     if (!stat.isDirectory()) return stat.mtimeMs;
     const inner = await walk(abs);
@@ -2105,19 +2333,19 @@ async function findLeftovers(switcherRoot, profiles, { olderThan = DAY, now = Da
       if (!stat || stat.isSymbolicLink()) continue;
       const m = name.match(LEFTOVER);
       if (m) {
-        if (now - await newest(abs, stat) > olderThan) found.push({ abs, root, rel: path.join(rel, m[1]), kind: m[2], folder: stat.isDirectory() });
+        if (olderThan <= 0 || now - await newest(abs, stat) > olderThan) found.push({ abs, root, rel: path.join(rel, m[1]), kind: m[2], folder: stat.isDirectory() });
       } else if (stat.isDirectory()) await scan(root, abs, path.join(rel, name));
     }
   };
   for (const r of roots) await scan(r.root, r.dir, r.rel);
-  return { found, skipped };
+  return found;
 }
 // Removes leftovers with the full safety rule: a file whose content is not
 // kept elsewhere is archived under a pinned manifest first. dryRun is read-only.
-async function cleanLeftovers({ switcherRoot, profiles, dryRun = false, confirm, olderThan, now, lock }) {
+async function cleanLeftovers({ switcherRoot, profiles, dryRun = false, confirm, olderThan, now, lock, alive, startTime }) {
   if (!dryRun && confirm !== true) throw new Error('Removing leftover files requires confirmation');
   await assertStorePlain(switcherRoot);
-  const { found, skipped } = await findLeftovers(switcherRoot, profiles, { olderThan, now });
+  const { found, skipped } = await findLeftovers(switcherRoot, profiles, { olderThan, now, alive, startTime });
   const items = [];
   for (const leftover of found) {
     const inner = leftover.folder ? await walk(leftover.abs) : { files: [{ abs: leftover.abs, rel: '', size: (await fs.lstat(leftover.abs)).size }], links: [] };
@@ -2130,6 +2358,9 @@ async function cleanLeftovers({ switcherRoot, profiles, dryRun = false, confirm,
   for (const item of items) {
     await withStoreLock(switcherRoot, 'leftover cleanup', async () => {
       await assertStorePlain(switcherRoot);
+      // Checked again under the lock: an aside left by an interrupted switch
+      // goes only while its target still holds identical content.
+      if (item.staleLock && item.kind === 'old' && !(await sameContent(item.abs, asideTarget(item.abs)))) { skipped.push({ path: item.abs, reason: 'its target changed or is gone; kept for recovery' }); return; }
       const { manifests, invalid } = await readManifests(switcherRoot);
       if (invalid.length) throw Object.assign(new Error(blockedMessage(invalid)), { code: 'EBLOCKED', unreadable: invalid.map(x => x.file) });
       const referenced = durableReferences(manifests);
@@ -2225,6 +2456,10 @@ async function verifyStore({ switcherRoot, profiles, alive, list }) {
   for (const entry of (await readRecovery(switcherRoot)) || []) problems.push(`Transfer recovery required: ${entry.destination || ''} ${entry.error || ''} (kept: ${(entry.asides || []).join(', ') || 'see manifest'}).`);
   let members = 0;
   for (const profile of profiles) {
+    const lockState = await switchLockStatus(profile.directory, { switcherRoot, alive }).catch(e => ({ status: 'unreadable', error: e.message }));
+    if (lockState.status === 'live') notes.push(`${profile.name}: switch lock held by a switch in progress (since ${switchLockTime(lockState)}).`);
+    else if (lockState.status === 'unreadable') problems.push(`${profile.name}: the switch lock could not be checked (${lockState.error}).`);
+    else if (lockState.status !== 'free') problems.push(`${profile.name}: switch lock ${lockState.status} (since ${switchLockTime(lockState)}). ${switchLockMessage(lockState, profile.name)}`);
     const statuses = {};
     for (const name of SHAREABLE) {
       const link = path.join(profile.directory, name), stat = await lstatOrNull(link);
@@ -2375,7 +2610,7 @@ function renderReconcile(result) {
 
 module.exports = {
   SHAREABLE, discardOutcome, reconcileDiverged, renderReconcile, readCleanupOverrides, accountIdentities, profileDirectories, captureStatus, assertCaptureCurrent, renameReplacing, isLinkable, identityBytes, externalNames, walk, collect, DAY, LEFTOVER, paths, normalize, realpath, staleTemps, removeStaleTemps, assertPlainPath, assertSharedPlain, assertStorePlain, managedLink, folderStatus, isPoolMember, poolMembers, removeLink, removeTree, writeAtomic, hashFile,
-  acquireStoreLock, withStoreLock, readStoreLock, releaseStaleLock, readJournal, assertNoMigration, assertNoMigrationPending, migrationMarker, clearMigrationMarker, readRecovery, recordRecovery, recoveryId, assertNoRecovery, resolveRecovery,
+  acquireStoreLock, withStoreLock, readStoreLock, releaseStaleLock, SWITCH_LOCK, processStartTime, readSwitchLock, switchLockState, switchLockStatus, switchLockMessage, acquireSwitchLock, releaseStaleSwitchLock, readJournal, assertNoMigration, assertNoMigrationPending, migrationMarker, clearMigrationMarker, readRecovery, recordRecovery, recoveryId, assertNoRecovery, resolveRecovery,
   putObject, putObjectFile, objectValid, objectPresent, readObject, storedObjects, legacyObjects, importObjects, compactArchive, capture, archivedVersions, discardVersions, exportVersion, restoreVersion, exportManifest, findLeftovers, cleanLeftovers, renderLeftovers, archiveOf, manifestPath, newManifestId, writeManifest, readManifests, gc, discardManifests,
   METRICS, metricValue, folderLabel, backupLabel, localTime, stopClaudeMessage, renderRecovery,
   listProcesses, isClaudeProcess, detectClaudeProcesses, livePids, assertClaudeStopped,

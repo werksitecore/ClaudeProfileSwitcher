@@ -83,10 +83,22 @@ Earlier versions saved a full copy of every changed conversation on every switch
 
 ### If Manage Storage reports a stale lock
 
-A lock stops two VS Code windows from changing storage at the same time. If a window closed in the middle of an operation, its lock stays behind, and storage actions report that storage is busy, naming a process that no longer exists.
+Locks stop two VS Code windows from changing the same files at the same time. If a window closes, reloads or restarts in the middle of an operation, its lock stays behind. There are two kinds.
+
+**Storage lock.** Storage actions report that storage is busy, naming a process that no longer exists.
 
 1. Run **Claude Profiles: Manage Storage**.
 2. Choose **Release Stale Storage Lock** and confirm. It is listed whenever a storage lock exists, but it releases the lock only when its owner is no longer running; otherwise it refuses and changes nothing.
+
+**Switch lock.** Each profile has its own lock while a conversation is carried into it. If a switch was cut off, switching into that profile reports that a switch was interrupted, with the date.
+
+1. Reload or close every other VS Code window, so none can still be switching into that profile.
+2. Run **Claude Profiles: Manage Storage**.
+3. If the message said that transfer files were left behind, choose **Remove Leftover Transfer Files** first. It archives anything unique before removing them. A moved-aside `.old-` version is removed only when the conversation next to it is identical; otherwise it is kept and the lock needs recovery (below).
+4. Choose **Clear Stale Switch Lock** and confirm. It is listed only for a profile whose lock was left by a switch that has stopped (its process has ended, or its process number now belongs to another program). A lock left by an older version, with no owner recorded, counts as stopped after 30 minutes. It removes only the lock, and refuses if another window is still switching or if leftover files remain.
+5. Switch again.
+
+If the message says **Transfer recovery required** instead, a switch failed and could not undo itself, or it stopped after moving the previous version of a conversation aside. That lock is kept on purpose and is never offered for clearing. The message lists the kept files (ending in `.old-` followed by an ID) and, when there is one, the backup record. Rename each kept file back to its original name (or check that the current file is correct), then delete the `.profile-switch-lock` folder in that profile by hand. **Verify Storage Integrity** lists every profile's switch lock and its state.
 
 ### Run Optimize Storage
 
@@ -129,9 +141,9 @@ Each profile keeps its own conversation folders (`projects`, `file-history`, `im
 - **Clean Redundant Backups** deletes old switch backups whose content is kept elsewhere, moving unique content into the archive first. It refuses until a complete capture has run since the last change to your history; Optimize Storage captures first, and the background capture also completes one.
 - **Restore or Export a Version** brings any archived version back, into a profile where that file is missing or to a file you choose. It never overwrites a different file.
 - **Remove Leftover Transfer Files** removes the temporary and moved-aside files of interrupted switches, archiving unique content first.
-- **Verify Storage Integrity** checks every archive block and rebuilds a sample of versions.
+- **Verify Storage Integrity** checks every archive block, rebuilds a sample of versions, and reports each profile's switch lock.
 - Each action that changes or deletes something opens a report first. Read it, then choose the button in the notification to continue. Nothing changes until you confirm. If the notification has closed, open Manage Storage again or run Notifications: Show Notifications.
-- Resolve Transfer Recovery, Resume Interrupted Migration, Resume Conversation Linking, Undo Conversation Linking, Move Recovery Store into Archive, Clear Migration Marker and Release Stale Storage Lock appear only when they are needed. Roll Back Shared Storage remains for folders shared by an earlier prototype; sharing whole folders is no longer offered.
+- Resolve Transfer Recovery, Resume Interrupted Migration, Resume Conversation Linking, Undo Conversation Linking, Move Recovery Store into Archive, Clear Migration Marker, Release Stale Storage Lock and Clear Stale Switch Lock appear only when they are needed. Roll Back Shared Storage remains for folders shared by an earlier prototype; sharing whole folders is no longer offered.
 
 ### Archive
 

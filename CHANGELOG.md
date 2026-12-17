@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.0.22: Interrupted switches no longer block a profile
+
+- **Fixed:** a switch that was interrupted (window closed or reloaded mid-transfer) left a `.profile-switch-lock` folder that blocked every later switch into that profile, with no way to clear it in the extension.
+- The error now names the profile and says what happened: another window is switching right now (with its process ID), an interrupted switch left a stale lock, or a transfer needs recovery.
+- New **Manage Storage → Clear Stale Switch Lock**. It only offers locks whose window has stopped (or, for locks from older versions, that are more than 30 minutes old), asks you to reload or close other windows first, and re-checks before removing anything.
+- A lock is kept, and never offered for clearing, when a moved-aside earlier version of a conversation is the only copy left. Remove Leftover Transfer Files never deletes such a file.
+- A reused process ID no longer makes an old lock look live.
+
 ## 0.0.21: New name
 
 - Renamed to **Profile Switcher for Claude Code**, with a clear note that it is unofficial and not affiliated with Anthropic. The extension ID is unchanged, so updating keeps your profiles, settings and storage. No other changes since 0.0.20.

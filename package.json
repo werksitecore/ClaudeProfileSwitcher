@@ -2,7 +2,7 @@
   "name": "claude-profile-switcher",
   "displayName": "Profile Switcher for Claude Code (Preview)",
   "description": "Switch between Claude Code accounts in VS Code (chat panel and CLI) and keep conversation storage small. Unofficial; not affiliated with Anthropic.",
-  "version": "0.0.21",
+  "version": "0.0.22",
   "preview": true,
   "publisher": "local-prototype",
   "repository": {

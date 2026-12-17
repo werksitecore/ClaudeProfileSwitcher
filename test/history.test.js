@@ -150,7 +150,7 @@ test('rejects traversal and concurrent transfer locks', async t => {
   const { source, destination, session } = await fixture(t);
   await assert.rejects(transferSession(source, destination, { ...session, project: '..' }), /Invalid/);
   await fs.mkdir(path.join(destination, '.profile-switch-lock'));
-  await assert.rejects(transferSession(source, destination, session), /Another transfer/);
+  await assert.rejects(transferSession(source, destination, session), e => e.code === 'ESWITCHLOCKED' && e.switchLock.status === 'live' && /Another window is switching into this profile right now/.test(e.message));
 });
 test('metadata-only startup records do not block copying real workspace conversations', async t => {
   const { source, destination } = await fixture(t);
